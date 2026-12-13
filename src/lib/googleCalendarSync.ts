@@ -16,14 +16,79 @@ const isCapacitor = () =>
 
 const STORAGE_KEY = "asuka_google_calendar_sync";
 
-// Event colors by whose plan it is, from Google Calendar's event colors:
-// Asuka-only plans are Lavender (colorId 1); shared ("Us") plans and Shota's
-// plans with Asuka are Grape (colorId 3). Events synced earlier in another
-// color are recolored in place on the next sync.
+// ---------- Whose calendar ----------
+
+// Each phone syncs one person's plans into a Google calendar on that phone:
+// Asuka (the default) or Shota. Each person has their own sync record and
+// calendar choice, so one person's sync never changes or removes the
+// other's events.
+export type SyncProfile = "asuka" | "shota";
+const PROFILE_KEY = "asuka_google_calendar_sync_profile";
+
+// Event colors, from Google Calendar's event colors: the person's own plans
+// in their color (Asuka: Lavender, colorId 1; Shota: Peacock, colorId 7) and
+// shared ("Us") plans, plus the other person's plans that include them, in
+// Grape (colorId 3). Events synced earlier in another color are recolored in
+// place on the next sync.
 type SyncColor = { key: string; name: string; hex: string };
-const ASUKA_COLOR: SyncColor = { key: "1", name: "Lavender", hex: "#7986CB" };
 const US_COLOR: SyncColor = { key: "3", name: "Grape", hex: "#8E24AA" };
-const colorFor = (item: PlannerItem): SyncColor => (item.owner === "mine" ? ASUKA_COLOR : US_COLOR);
+
+type ProfileConfig = {
+  name: string;
+  ownOwner: PlannerItem["owner"];
+  otherOwner: PlannerItem["owner"];
+  otherName: string;
+  // Names that mark this person as a participant in the other person's plan.
+  names: RegExp;
+  ownColor: SyncColor;
+  storageKey: string;
+};
+
+const PROFILES: Record<SyncProfile, ProfileConfig> = {
+  asuka: {
+    name: "Asuka",
+    ownOwner: "mine",
+    otherOwner: "partner",
+    otherName: "Shota",
+    names: /asuka|あすか|アスカ|明日香/i,
+    ownColor: { key: "1", name: "Lavender", hex: "#7986CB" },
+    // Asuka's record keeps the key it has always used.
+    storageKey: STORAGE_KEY
+  },
+  shota: {
+    name: "Shota",
+    ownOwner: "partner",
+    otherOwner: "mine",
+    otherName: "Asuka",
+    names: /shota|しょうた|ショウタ|翔太|祥太|将太/i,
+    ownColor: { key: "7", name: "Peacock", hex: "#039BE5" },
+    storageKey: `${STORAGE_KEY}:shota`
+  }
+};
+
+export const getSyncProfile = (): SyncProfile => {
+  try {
+    return localStorage.getItem(PROFILE_KEY) === "shota" ? "shota" : "asuka";
+  } catch {
+    return "asuka";
+  }
+};
+
+export function setSyncProfile(profile: SyncProfile): void {
+  try {
+    localStorage.setItem(PROFILE_KEY, profile);
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export const getSyncProfileInfo = (profile: SyncProfile = getSyncProfile()) => {
+  const config = PROFILES[profile];
+  return { name: config.name, otherName: config.otherName, ownColor: config.ownColor.name, usColor: US_COLOR.name };
+};
+
+const colorFor = (item: PlannerItem, profile: SyncProfile): SyncColor =>
+  item.owner === PROFILES[profile].ownOwner ? PROFILES[profile].ownColor : US_COLOR;
 
 // A calendar event as listed by the native helper (one-off events and
 // recurring series; exceptions to a series are left out).
@@ -125,18 +190,18 @@ export type SyncResult = {
 
 const emptyState = (): SyncState => ({ calendarId: null, events: {}, lastSyncedAt: null });
 
-function loadState(): SyncState {
+function loadState(profile: SyncProfile = getSyncProfile()): SyncState {
   try {
-    const raw = localStorage.getItem(STORAGE_KEY);
+    const raw = localStorage.getItem(PROFILES[profile].storageKey);
     return raw ? { ...emptyState(), ...(JSON.parse(raw) as Partial<SyncState>) } : emptyState();
   } catch {
     return emptyState();
   }
 }
 
-function saveState(state: SyncState): void {
+function saveState(state: SyncState, profile: SyncProfile = getSyncProfile()): void {
   try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+    localStorage.setItem(PROFILES[profile].storageKey, JSON.stringify(state));
   } catch {
     // ignore storage errors
   }
@@ -337,12 +402,12 @@ function toInsert(plan: EventPlan, color: SyncColor): EventInsert {
 
 // ---------- Which plans sync ----------
 
-// The calendar belongs to Asuka, so only plans she is part of are synced:
-// her own plans, shared ("Us") plans, and Shota's plans that list her as a
-// participant.
-const ASUKA_NAMES = /asuka|あすか|アスカ|明日香/i;
-export const isAsukaInvolved = (item: PlannerItem): boolean =>
-  item.owner !== "partner" || ASUKA_NAMES.test(item.participants ?? "");
+// Only plans the person is part of are synced: their own plans, shared
+// ("Us") plans, and the other person's plans that list them as a participant.
+export const isInvolved = (item: PlannerItem, profile: SyncProfile): boolean =>
+  item.owner !== PROFILES[profile].otherOwner || PROFILES[profile].names.test(item.participants ?? "");
+
+export const isAsukaInvolved = (item: PlannerItem): boolean => isInvolved(item, "asuka");
 
 // ---------- Duplicate detection ----------
 
@@ -454,10 +519,12 @@ export async function syncToGoogleCalendar(
   ownerLabel: (owner: PlannerItem["owner"]) => string,
   onStatus?: (status: string) => void
 ): Promise<SyncResult> {
+  // Captured once, so the whole sync uses one person's plans and record.
+  const profile = getSyncProfile();
   onStatus?.("Checking calendar permission…");
   await ensurePermission();
 
-  const state = loadState();
+  const state = loadState(profile);
   if (!state.calendarId) {
     throw new Error("Choose a Google calendar to sync to first.");
   }
@@ -475,7 +542,7 @@ export async function syncToGoogleCalendar(
   };
 
   const planned = items
-    .filter(isAsukaInvolved)
+    .filter((item) => isInvolved(item, profile))
     .map((item) => ({ item, plan: buildEventPlan(item, ownerLabel) }))
     .filter((entry): entry is { item: PlannerItem; plan: EventPlan } => entry.plan !== null); // skips undated items
 
@@ -536,7 +603,7 @@ export async function syncToGoogleCalendar(
   }
   // Plans still in the app that are no longer synced (e.g. Shota-only plans)
   // have their events removed from the calendar.
-  const outOfScope = items.filter((item) => !isAsukaInvolved(item) && state.events[item.id]);
+  const outOfScope = items.filter((item) => !isInvolved(item, profile) && state.events[item.id]);
   for (const item of outOfScope) {
     extraIds.push(state.events[item.id].eventId);
     delete state.events[item.id];
@@ -557,7 +624,7 @@ export async function syncToGoogleCalendar(
     const existing = state.events[item.id];
     if (existing && sameHash(existing.hash, hash)) {
       result.unchanged += 1;
-      const color = colorFor(item);
+      const color = colorFor(item, profile);
       if (existing.colorKey !== color.key) {
         recolors.push({ id: existing.eventId, colorKey: color.key, color: color.hex });
         state.events[item.id] = { eventId: existing.eventId, hash, colorKey: color.key };
@@ -588,13 +655,13 @@ export async function syncToGoogleCalendar(
         if (state.events[item.id] && deletes.includes(state.events[item.id].eventId)) delete state.events[item.id];
       }
     }
-    saveState(state);
+    saveState(state, profile);
 
     for (let start = 0; start < creatable.length; start += APPLY_CHUNK) {
       const chunk = creatable.slice(start, start + APPLY_CHUNK);
       const { insertedIds, errors } = await tools.applyChanges({
         calendarId,
-        inserts: chunk.map(({ item, plan }) => toInsert(plan, colorFor(item)))
+        inserts: chunk.map(({ item, plan }) => toInsert(plan, colorFor(item, profile)))
       });
       problems.push(...errors);
       chunk.forEach(({ item, plan, replaced }, index) => {
@@ -603,11 +670,11 @@ export async function syncToGoogleCalendar(
           result.failed += 1;
           return;
         }
-        state.events[item.id] = { eventId, hash: hashPlan(plan), colorKey: colorFor(item).key };
+        state.events[item.id] = { eventId, hash: hashPlan(plan), colorKey: colorFor(item, profile).key };
         if (replaced) result.updated += 1;
         else result.created += 1;
       });
-      saveState(state);
+      saveState(state, profile);
       onStatus?.(`Adding ${Math.min(total, start + APPLY_CHUNK)}/${total}…`);
     }
   } catch (error) {
@@ -630,27 +697,31 @@ export async function syncToGoogleCalendar(
   }
 
   state.lastSyncedAt = Date.now();
-  saveState(state);
+  saveState(state, profile);
   return result;
 }
 
 // ---------- Unsync ----------
 
-// Deletes every event this app put in any calendar on this phone: events it
-// tracks plus any event carrying its "<Category> · <Owner>" line. The user's
-// own events are not touched.
+// Deletes the events this app added for the current person: events tracked in
+// their record plus any event carrying the app's "<Category> · <Owner>" line
+// in their chosen calendar (in every calendar on the phone if none is chosen).
+// The other person's synced events in another calendar and the user's own
+// events are not touched.
 export async function removeSyncedEvents(): Promise<number> {
+  const profile = getSyncProfile();
   await ensurePermission();
-  const state = loadState();
+  const state = loadState(profile);
   const tools = await getCalendarTools();
 
   const ids = new Set(Object.values(state.events).map((synced) => synced.eventId));
-  for (const row of (await tools.listEvents({})).events) {
+  const rows = (await tools.listEvents(state.calendarId ? { calendarId: state.calendarId } : {})).events;
+  for (const row of rows) {
     if (isAppEvent(row.description)) ids.add(row.id);
   }
 
   const { deleted, errors } = await tools.applyChanges({ deletes: [...ids] });
-  saveState({ calendarId: state.calendarId, colorKey: state.colorKey, events: {}, lastSyncedAt: null });
+  saveState({ calendarId: state.calendarId, colorKey: state.colorKey, events: {}, lastSyncedAt: null }, profile);
   if (errors.length && deleted === 0) throw new Error(`Couldn't remove events (${errors[0]}).`);
   return deleted;
 }

@@ -28,11 +28,15 @@ import {
 import {
   getLastCalendarSyncAt,
   getSelectedSyncCalendarId,
+  getSyncProfile,
+  getSyncProfileInfo,
   listSyncCalendars,
   removeSyncedEvents,
   setSelectedSyncCalendarId,
+  setSyncProfile,
   syncToGoogleCalendar,
-  type SyncCalendarOption
+  type SyncCalendarOption,
+  type SyncProfile
 } from "@/lib/googleCalendarSync";
 
 const pad = (value: number) => value.toString().padStart(2, "0");
@@ -791,9 +795,25 @@ export default function Home() {
     }
   };
 
+  // Whose plans this phone syncs (Asuka by default, or Shota); each has its
+  // own sync record and calendar choice.
+  const [calendarSyncProfile, setCalendarSyncProfile] = useState<SyncProfile>("asuka");
+  const calendarSyncProfileInfo = getSyncProfileInfo(calendarSyncProfile);
+
   useEffect(() => {
+    setCalendarSyncProfile(getSyncProfile());
     setLastCalendarSyncAt(getLastCalendarSyncAt());
   }, []);
+
+  const chooseCalendarSyncProfile = (profile: SyncProfile) => {
+    if (isCalendarSyncing || profile === calendarSyncProfile) return;
+    setSyncProfile(profile);
+    setCalendarSyncProfile(profile);
+    setCalendarChoices(null);
+    setCalendarSyncMessage(null);
+    setCalendarSyncDiagnostics(null);
+    setLastCalendarSyncAt(getLastCalendarSyncAt());
+  };
 
   // Tapping Sync first asks which Google calendar to sync to (skipped when the
   // phone has only one); choosing one starts the sync.
@@ -826,7 +846,9 @@ export default function Home() {
         result.created ? `${result.created} added` : "",
         result.updated ? `${result.updated} updated` : "",
         result.duplicatesRemoved ? `${result.duplicatesRemoved} duplicates removed` : "",
-        result.outOfScopeRemoved ? `${result.outOfScopeRemoved} Shota-only plans removed` : "",
+        result.outOfScopeRemoved
+          ? `${result.outOfScopeRemoved} ${calendarSyncProfileInfo.otherName}-only plans removed`
+          : "",
         result.failed ? `${result.failed} failed` : ""
       ].filter(Boolean);
       setCalendarSyncMessage(parts.length ? `Synced: ${parts.join(", ")}.` : "Everything is already up to date.");
@@ -2475,6 +2497,31 @@ export default function Home() {
                   </div>
                 ) : (
                   <>
+                    <div className="mb-3">
+                      <p className={`text-[11px] ${isDarkMode ? "text-slate-400" : "text-slate-500"}`}>Sync plans for</p>
+                      <div className={`mt-1 grid grid-cols-2 gap-1 rounded-full p-1 ${isDarkMode ? "bg-slate-900" : "bg-pink-50"}`}>
+                        {(["asuka", "shota"] as const).map((profile) => (
+                          <button
+                            key={profile}
+                            type="button"
+                            disabled={isCalendarSyncing}
+                            onClick={() => chooseCalendarSyncProfile(profile)}
+                            aria-pressed={calendarSyncProfile === profile}
+                            className={`rounded-full px-3 py-1 text-xs font-semibold transition disabled:opacity-60 ${
+                              calendarSyncProfile === profile
+                                ? isDarkMode
+                                  ? "bg-slate-700 text-white"
+                                  : "bg-white text-pink-600 shadow"
+                                : isDarkMode
+                                  ? "text-slate-400"
+                                  : "text-slate-500"
+                            }`}
+                          >
+                            {getSyncProfileInfo(profile).name}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
                     <button
                       type="button"
                       disabled={isCalendarSyncing}
@@ -2490,7 +2537,7 @@ export default function Home() {
                         : calendarSyncMessage ??
                         (lastCalendarSyncAt
                           ? `Last synced ${new Date(lastCalendarSyncAt).toLocaleString()}`
-                          : "Adds Asuka's plans in Lavender and shared plans in Grape, new and edited. Plans deleted here stay in Google Calendar.")}
+                          : `Adds ${calendarSyncProfileInfo.name}'s plans in ${calendarSyncProfileInfo.ownColor} and shared plans in ${calendarSyncProfileInfo.usColor}, new and edited, to a Google calendar on this phone. Plans deleted here stay in Google Calendar.`)}
                     </p>
                     <p className={`mt-2 text-[10px] ${isDarkMode ? "text-slate-500" : "text-slate-400"}`}>
                       App version {process.env.NEXT_PUBLIC_BUILD_ID}
